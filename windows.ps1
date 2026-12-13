@@ -1,0 +1,15 @@
+# Writes a JSON list of open program windows every 2 seconds (for the dock's "running apps")
+param([int]$SelfPid = 0)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$skip = 'TextInputHost', 'ShellExperienceHost', 'SearchHost', 'StartMenuExperienceHost', 'LockApp'
+while ($true) {
+  try {
+    $list = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -and $_.Id -ne $SelfPid -and $skip -notcontains $_.ProcessName } | ForEach-Object {
+      $p = ''; try { $p = $_.Path } catch {}
+      [pscustomobject]@{ hwnd = [int64]$_.MainWindowHandle; name = $_.ProcessName; title = $_.MainWindowTitle; path = $p }
+    })
+    ConvertTo-Json -InputObject $list -Compress
+  } catch { '[]' }
+  [Console]::Out.Flush()
+  Start-Sleep -Seconds 2
+}

@@ -1,0 +1,65 @@
+{
+  "name": "widgdows",
+  "productName": "Widgdows",
+  "version": "0.9.0",
+  "description": "Widgdows: a notch, a dock, a start menu and glass widgets for Windows. Open source.",
+  "main": "main.js",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win msi --publish never",
+    "dist:exe": "electron-builder --win nsis --publish never"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.0.0"
+  },
+  "build": {
+    "appId": "dk.widgdows.app",
+    "productName": "Widgdows",
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer.js",
+      "extras.js",
+      "index.html",
+      "notch.html",
+      "notch.js",
+      "start.html",
+      "start.js",
+      "gallery.json",
+      "media.ps1",
+      "taskbar.ps1",
+      "windows.ps1",
+      "winkey.ps1",
+      "art.ps1",
+      "assets/**",
+      "locales/**"
+    ],
+    "asarUnpack": [
+      "*.ps1"
+    ],
+    "win": {
+      "target": [
+        "msi"
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "msi": {
+      "oneClick": false,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Widgdows",
+      "artifactName": "Widgdows-Setup-${version}.${ext}"
+    }
+  }
+}

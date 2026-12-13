@@ -1,0 +1,72 @@
+# Controls the Windows taskbar. Reads one JSON line at a time from stdin:
+# {"autohide":true,"align":"keep|left|center","state":0-4,"color":<AABBGGRR som int>}  eller {"restore":true}
+# When Widgdows closes (stdin closes), the taskbar is restored automatically.
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public class TB {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int l, t, r, b; }
+  [StructLayout(LayoutKind.Sequential)] public struct APPBARDATA { public int cbSize; public IntPtr hWnd; public uint cb; public uint edge; public RECT rc; public int lParam; }
+  [StructLayout(LayoutKind.Sequential)] public struct ACCENT { public int State; public int Flags; public int Color; public int Anim; }
+  [StructLayout(LayoutKind.Sequential)] public struct WCAD { public int Attr; public IntPtr Data; public int Size; }
+  [DllImport("shell32.dll")] public static extern UIntPtr SHAppBarMessage(uint msg, ref APPBARDATA d);
+  [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr after, string c, string w);
+  [DllImport("user32.dll")] public static extern int SetWindowCompositionAttribute(IntPtr h, ref WCAD d);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  public static void Focus(IntPtr h) { keybd_event(0x12, 0, 0, UIntPtr.Zero); keybd_event(0x12, 0, 2, UIntPtr.Zero); if (IsIconic(h)) ShowWindow(h, 9); SetForegroundWindow(h); }
+  public static void Visible(bool v) { // hide/show the taskbar windows themselves (all screens)
+    foreach (string cls in new string[] { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" }) {
+      IntPtr h = FindWindowEx(IntPtr.Zero, IntPtr.Zero, cls, null);
+      while (h != IntPtr.Zero) { ShowWindow(h, v ? 5 : 0); h = FindWindowEx(IntPtr.Zero, h, cls, null); }
+    }
+  }
+  [StructLayout(LayoutKind.Sequential)] public struct WR { public int l, t, r, b; }
+  [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint a, uint u, ref WR r, uint f);
+  public static WR Work() { WR r = new WR(); SystemParametersInfo(0x30, 0, ref r, 0); return r; }
+  public static void SetWork(WR r) { SystemParametersInfo(0x2F, 0, ref r, 2); }
+  public static void Key(int vk) { keybd_event((byte)vk, 0, 0, UIntPtr.Zero); keybd_event((byte)vk, 0, 2, UIntPtr.Zero); }
+  public static int GetState() { APPBARDATA d = new APPBARDATA(); d.cbSize = Marshal.SizeOf(d); return (int)SHAppBarMessage(4, ref d); }
+  public static void SetState(int s) { APPBARDATA d = new APPBARDATA(); d.cbSize = Marshal.SizeOf(d); d.lParam = s; SHAppBarMessage(10, ref d); }
+  public static void Accent(int state, int color) {
+    foreach (string cls in new string[] { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" }) {
+      IntPtr h = FindWindowEx(IntPtr.Zero, IntPtr.Zero, cls, null);
+      while (h != IntPtr.Zero) { // the taskbars of all screens
+        ACCENT a = new ACCENT(); a.State = state; a.Flags = 2; a.Color = color;
+        int sz = Marshal.SizeOf(a); IntPtr p = Marshal.AllocHGlobal(sz); Marshal.StructureToPtr(a, p, false);
+        WCAD w = new WCAD(); w.Attr = 19; w.Data = p; w.Size = sz; SetWindowCompositionAttribute(h, ref w); Marshal.FreeHGlobal(p);
+        h = FindWindowEx(IntPtr.Zero, h, cls, null);
+      }
+    }
+  }
+}
+"@
+$reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+$orig = [TB]::GetState()
+$origAl = 1; try { $origAl = (Get-ItemProperty $reg -Name TaskbarAl -ErrorAction Stop).TaskbarAl } catch {}
+$lastHide = $null; $lastAl = $null; $lastGone = $false
+$origWork = [TB]::Work(); $lastRes = 0
+function Restore { [TB]::SetWork($origWork); [TB]::Visible($true); [TB]::SetState($orig); [TB]::Accent(0, 0); try { Set-ItemProperty $reg -Name TaskbarAl -Value $origAl -Type DWord } catch {} }
+[Console]::Out.WriteLine('ready'); [Console]::Out.Flush()
+while (($line = [Console]::In.ReadLine()) -ne $null) {
+  try {
+    $c = $line | ConvertFrom-Json
+    if ($c.focus) { [TB]::Focus([IntPtr][int64]$c.focus); continue }
+    if ($c.key) { [TB]::Key([int]$c.key); continue }
+    if ($c.restore) { Restore; $lastHide = $null; $lastAl = $null; $lastGone = $false; continue }
+    $h = [bool]$c.autohide
+    if ($h -ne $lastHide) { if ($h) { [TB]::SetState(1) } else { [TB]::SetState(2) }; $lastHide = $h }
+    if ($c.align -ne 'keep' -and $c.align -ne $lastAl) {
+      $v = 1; if ($c.align -eq 'left') { $v = 0 }
+      Set-ItemProperty $reg -Name TaskbarAl -Value $v -Type DWord; $lastAl = $c.align
+    }
+    [TB]::Accent([int]$c.state, [int]$c.color)
+    $g = [bool]$c.gone
+    if ($g) { [TB]::Visible($false) } elseif ($lastGone) { [TB]::Visible($true) }
+    $lastGone = $g
+    $rs = 0; if ($g -and $c.reserve) { $rs = [int]$c.reserve }
+    if ($rs -ne $lastRes) { $w = [TB]::Work(); $w.b = $origWork.b - $rs; if ($rs -eq 0) { $w.b = $origWork.b }; [TB]::SetWork($w); $lastRes = $rs }
+  } catch {}
+}
+Restore

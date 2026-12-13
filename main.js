@@ -1,0 +1,463 @@
+const { app, BrowserWindow, ipcMain, globalShortcut, Tray, Menu, dialog, screen, nativeImage, shell, net, desktopCapturer, safeStorage, nativeTheme, systemPreferences } = require('electron');
+const path = require('path'), fs = require('fs'), os = require('os');
+const { spawn, execFile } = require('child_process');
+
+let mediaAt = 0, winsAt = 0, tbReady = false, ghToken = null, lastWp = 0;
+const wins = new Map(); // display-id -> BrowserWindow (one overlay per screen)
+let tray, mediaProc, winProc, tbProc, tbCfg = null, editing = false;
+let appWin = null, quitting = false;
+let startWin = null, notchWin = null, lastStartHide = 0, winkeyProc = null, winkeyOn = false, lastTitle = '', artBusy = false, appCache = null, appCacheAt = 0;
+const topWins = new Map(); // overlay layer that sits on top of apps (e.g. the dock)
+const gotLock = app.requestSingleInstanceLock();
+const startHidden = process.argv.includes('--hidden'); // e.g. when started with Windows
+const ICON = path.join(__dirname, 'assets', 'icon.png');
+const cfgFile = () => path.join(app.getPath('userData'), 'layout.json');
+const unpacked = f => path.join(__dirname, f).replace('app.asar', 'app.asar.unpacked');
+const psArgs = (f, ...extra) => ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', unpacked(f), ...extra];
+const iconCache = new Map();
+const all = (ch, d) => [...wins.values(), ...topWins.values(), appWin, notchWin, startWin].forEach(w => { if (w && !w.isDestroyed()) w.webContents.send(ch, d); });
+
+/* ===== Saved settings: { taskbar, screens: { <display-id>: { widgets } } } ===== */
+function readCfg() {
+  let c; try { c = JSON.parse(fs.readFileSync(cfgFile(), 'utf8')); } catch { return { screens: {} }; }
+  const pid = screen.getPrimaryDisplay().id;
+  if (Array.isArray(c)) return { screens: { [pid]: { widgets: c } } };                       // old format
+  if (c.widgets) return { taskbar: c.taskbar, screens: { [pid]: { widgets: c.widgets } } };   // old format
+  return { taskbar: c.taskbar, settings: c.settings, screens: c.screens || {} };
+}
+const writeCfg = c => fs.writeFileSync(cfgFile(), JSON.stringify(c, null, 2));
+
+/* ===== Windows ===== */
+function setEditFor(w, v) {
+  if (w.isDestroyed()) return;
+  w.setIgnoreMouseEvents(!v, { forward: true });
+  if (v) w.show();
+  w.webContents.send('edit', v);
+}
+function setEdit(v) {
+  editing = v; wins.forEach(w => setEditFor(w, v));
+  if (v) { const f = wins.get(screen.getPrimaryDisplay().id) || [...wins.values()][0]; if (f) f.focus(); }
+}
+function createWin(d, n) {
+  const w = new BrowserWindow({
+    x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height,
+    transparent: true, frame: false, skipTaskbar: true, resizable: false, movable: false, hasShadow: false, icon: ICON,
+    webPreferences: { preload: path.join(__dirname, 'preload.js') }
+  });
+  w.loadFile('index.html', { query: { d: String(d.id), n: String(n), p: d.id === screen.getPrimaryDisplay().id ? '1' : '0' } });
+  w.webContents.on('did-finish-load', () => setEditFor(w, editing));
+  wins.set(d.id, w);
+  const t = new BrowserWindow({ // layer 2: widgets with "Show on top of apps" (dock etc.)
+    x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height,
+    transparent: true, frame: false, skipTaskbar: true, resizable: false, movable: false, hasShadow: false, alwaysOnTop: true, focusable: false, icon: ICON,
+    webPreferences: { preload: path.join(__dirname, 'preload.js') }
+  });
+  t.setAlwaysOnTop(true, 'floating');
+  t.loadFile('index.html', { query: { d: String(d.id), n: String(n), p: d.id === screen.getPrimaryDisplay().id ? '1' : '0', layer: 'top' } });
+  t.webContents.on('did-finish-load', () => setEditFor(t, false));
+  topWins.set(d.id, t);
+}
+function syncWindows() { // called at start and when screens are connected, removed or changed
+  const ds = screen.getAllDisplays();
+  for (const [id, w] of wins) if (!ds.find(d => d.id === id)) { w.destroy(); wins.delete(id); const t = topWins.get(id); if (t) t.destroy(); topWins.delete(id); }
+  ds.forEach((d, i) => { const w = wins.get(d.id); if (w) { w.setBounds(d.bounds); const t = topWins.get(d.id); if (t) t.setBounds(d.bounds); } else createWin(d, i + 1); });
+  syncNotch();
+}
+
+/* ===== Helper processes ===== */
+function startMedia() {
+  if (process.platform !== 'win32') return;
+  mediaProc = spawn('powershell', psArgs('media.ps1'));
+  let buf = '';
+  mediaProc.stdout.on('data', d => {
+    buf += d.toString('utf8');
+    const lines = buf.split(/\r?\n/); buf = lines.pop();
+    for (const l of lines) { try { onMedia(JSON.parse(l)); mediaAt = Date.now(); } catch {} }
+  });
+  mediaProc.on('error', () => {});
+}
+function startWindows() { // open program windows for the dock's running apps
+  if (process.platform !== 'win32') return;
+  winProc = spawn('powershell', psArgs('windows.ps1', String(process.pid)));
+  let buf = '';
+  winProc.stdout.on('data', d => {
+    buf += d.toString('utf8');
+    const lines = buf.split(/\r?\n/); buf = lines.pop();
+    for (const l of lines) { try { all('wins', JSON.parse(l)); winsAt = Date.now(); } catch {} }
+  });
+  winProc.on('error', () => {});
+}
+function startTaskbar() { // lives as long as Widgdows runs and restores the taskbar when it closes
+  if (process.platform !== 'win32') return;
+  tbProc = spawn('powershell', psArgs('taskbar.ps1'), { stdio: ['pipe', 'pipe', 'ignore'] });
+  tbProc.stdout.on('data', d => { if (String(d).includes('ready')) tbReady = true; });
+  tbProc.on('error', () => {}); tbProc.stdin.on('error', () => {});
+  setInterval(() => { if (tbCfg && !tbCfg.restore) tbSend(tbCfg); }, 3000); // Windows nulstiller ind imellem
+}
+function cmd(c) { try { tbProc.stdin.write(JSON.stringify(c) + '\n'); } catch {} }
+function tbSend(c) { tbCfg = c; const sf = screen.getPrimaryDisplay().scaleFactor || 1; cmd(c && !c.restore ? { ...c, reserve: Math.round(96 * sf) } : c); } // reserve: the dock keeps its own strip, so maximized windows stop above it
+function startStats() {
+  let prev = os.cpus();
+  setInterval(() => {
+    const c = os.cpus(); let idle = 0, tot = 0;
+    c.forEach((x, i) => { for (const k in x.times) tot += x.times[k] - prev[i].times[k]; idle += x.times.idle - prev[i].times.idle; });
+    prev = c;
+    all('stats', { cpu: tot ? Math.round(100 * (1 - idle / tot)) : 0, ram: Math.round(100 * (1 - os.freemem() / os.totalmem())), up: Math.round(os.uptime()) });
+  }, 2000);
+}
+
+/* ===== The app itself: one normal window, which is the editor. The overlay only shows widgets. ===== */
+function createApp() {
+  const p = screen.getPrimaryDisplay();
+  appWin = new BrowserWindow({ width: 1280, height: 800, minWidth: 900, minHeight: 600, title: 'Widgdows', icon: ICON, backgroundColor: '#0c0e13',
+    autoHideMenuBar: true, show: false, webPreferences: { preload: path.join(__dirname, 'preload.js') } });
+  appWin.setMenuBarVisibility(false);
+  appWin.loadFile('index.html', { query: { mode: 'app', d: String(p.id), n: '1', p: '1' } });
+  appWin.once('ready-to-show', () => { if (!startHidden) appWin.show(); });
+  appWin.on('close', e => { if (!quitting) { e.preventDefault(); appWin.hide(); } }); // closing the window keeps the widgets running
+}
+function openApp() {
+  if (!appWin || appWin.isDestroyed()) createApp();
+  if (appWin.isMinimized()) appWin.restore();
+  appWin.show(); appWin.focus();
+}
+if (!gotLock) app.quit(); else app.on('second-instance', () => openApp()); // starting the app again opens the window
+app.on('before-quit', () => { quitting = true; });
+app.on('window-all-closed', () => {});
+/* ===== Notch (its own window on top of everything, hides itself) ===== */
+const NOTCH_DEF = { on: true, mode: 'autohide', w: 200, h: 34, ew: 400, eh: 112, x: 0, flush: false, player: true,
+  compact: [{ k: 'media' }, { k: 'clock' }], nook: [{ k: 'media' }, { k: 'week' }, { k: 'status', list: ['battery', 'network', 'cpu'] }], tray: [] };
+const DEF_SET = { lang: 'en', fmt: 'language' }; // English by default, whatever the Windows language
+const settingsOf = () => ({ ...DEF_SET, ...(readCfg().settings || {}) });
+const notchCfg = () => ({ ...NOTCH_DEF, ...(settingsOf().notch || {}) });
+function notchBounds() {
+  const d = screen.getPrimaryDisplay(), n = notchCfg(), w = n.ew + 80, h = n.eh + 70;
+  return { x: Math.round(d.bounds.x + (d.bounds.width - w) / 2 + (+n.x || 0)), y: d.bounds.y, width: w, height: h };
+}
+function syncNotch() {
+  const n = notchCfg();
+  if (!n.on) { if (notchWin && !notchWin.isDestroyed()) notchWin.destroy(); notchWin = null; return; }
+  if (!notchWin || notchWin.isDestroyed()) {
+    notchWin = new BrowserWindow({ ...notchBounds(), transparent: true, frame: false, alwaysOnTop: true, skipTaskbar: true, focusable: false, resizable: false, movable: false, hasShadow: false, show: false, icon: ICON,
+      webPreferences: { preload: path.join(__dirname, 'preload.js') } });
+    notchWin.setAlwaysOnTop(true, 'screen-saver');
+    notchWin.setIgnoreMouseEvents(true, { forward: true });
+    notchWin.loadFile('notch.html');
+    notchWin.once('ready-to-show', () => notchWin.showInactive());
+  } else notchWin.setBounds(notchBounds());
+}
+
+/* ===== Start menu (Windows key) ===== */
+const startCfg = () => ({ winKey: true, groups: [], ...(settingsOf().start || {}) });
+const SW_W = 640, SW_H = 430;
+function createStart() {
+  startWin = new BrowserWindow({ width: SW_W, height: SW_H, show: false, frame: false, transparent: true, resizable: false, skipTaskbar: true, alwaysOnTop: true, hasShadow: false, icon: ICON,
+    webPreferences: { preload: path.join(__dirname, 'preload.js') } });
+  startWin.setAlwaysOnTop(true, 'pop-up-menu');
+  startWin.loadFile('start.html');
+  startWin.on('blur', () => hideStart());
+}
+function hideStart() { if (startWin && !startWin.isDestroyed() && startWin.isVisible()) { startWin.hide(); lastStartHide = Date.now(); } }
+function toggleStart() {
+  if (startWin && !startWin.isDestroyed() && startWin.isVisible()) return hideStart();
+  if (Date.now() - lastStartHide < 250) return; // the Windows key just closed it (via blur)
+  if (!startWin || startWin.isDestroyed()) createStart();
+  const d = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).bounds;
+  startWin.setBounds({ x: Math.round(d.x + (d.width - SW_W) / 2), y: Math.round(d.y + d.height - SW_H - 100), width: SW_W, height: SW_H });
+  startWin.webContents.send('start-open'); startWin.show(); startWin.focus();
+}
+function syncWinKey() { // helper script that listens for the Windows key on its own
+  const on = process.platform === 'win32' && startCfg().winKey !== false;
+  if (on && !winkeyProc) {
+    winkeyProc = spawn('powershell', psArgs('winkey.ps1'), { stdio: ['pipe', 'pipe', 'ignore'] });
+    let buf = '';
+    winkeyProc.stdout.on('data', d => { buf += d.toString(); const ls = buf.split(/\r?\n/); buf = ls.pop(); ls.forEach(l => { if (l.trim() === 'ready') winkeyOn = true; else if (l.trim() === 'win') toggleStart(); }); });
+    winkeyProc.on('error', () => {}); winkeyProc.on('exit', () => { winkeyProc = null; winkeyOn = false; });
+  } else if (!on && winkeyProc) { winkeyProc.kill(); winkeyProc = null; winkeyOn = false; }
+}
+async function scanApps() { // installed apps = Start menu shortcuts + Windows Store apps
+  if (appCache && Date.now() - appCacheAt < 60000) return appCache;
+  const roots = [path.join(process.env.ProgramData || 'C:\\ProgramData', 'Microsoft', 'Windows', 'Start Menu', 'Programs'), path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs')];
+  const out = new Map();
+  const walkDir = (dir, group, depth) => {
+    let es; try { es = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of es) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory() && depth < 3) walkDir(p, group || e.name, depth + 1);
+      else if (/\.lnk$/i.test(e.name)) { const name = e.name.slice(0, -4); if (/uninstall|afinstaller|readme|documentation|\bhelp\b|manual/i.test(name)) continue; const k = name.toLowerCase(); if (!out.has(k)) out.set(k, { name, path: p, group: group || '' }); }
+    }
+  };
+  roots.forEach(r => walkDir(r, '', 0));
+  if (process.platform === 'win32') await new Promise(res => execFile('powershell', ['-NoProfile', '-Command', 'Get-StartApps | ConvertTo-Json -Compress'], { windowsHide: true, timeout: 15000, maxBuffer: 4e6 }, (e, o) => {
+    try { [].concat(JSON.parse(o)).forEach(a => { if (a && a.AppID && String(a.AppID).includes('!')) { const k = String(a.Name).toLowerCase(); if (!out.has(k)) out.set(k, { name: String(a.Name), uwp: String(a.AppID), group: '' }); } }); } catch {}
+    res();
+  }));
+  appCache = [...out.values()].sort((a, b) => a.name.localeCompare(b.name)); appCacheAt = Date.now(); return appCache;
+}
+function defaultGroups(apps) { // first time: Pinned + groups from the Start menu folders
+  const favs = [];
+  for (const re of [/chrome/i, /edge/i, /firefox/i, /spotify/i, /discord/i, /steam/i, /visual studio code|^code$/i, /word/i, /excel/i, /powerpoint/i, /outlook/i, /terminal|powershell/i, /notepad|notesblok/i, /claude/i, /explorer|stifinder/i]) { const m = apps.find(a => re.test(a.name)); if (m && !favs.includes(m)) favs.push(m); }
+  const by = {}; apps.forEach(a => { if (a.group) (by[a.group] = by[a.group] || []).push(a); });
+  const cut = a => ({ name: a.name, path: a.path, uwp: a.uwp });
+  if (!favs.length) apps.slice(0, 8).forEach(a => favs.push(a)); // never an empty start menu: fall back to the first apps
+  const g = []; if (favs.length) g.push({ key: 'pinned', name: '', apps: favs.slice(0, 8).map(cut) });
+  Object.entries(by).filter(([, v]) => v.length >= 2).sort((a, b) => b[1].length - a[1].length).slice(0, 5).forEach(([n, v]) => g.push({ name: n, apps: v.slice(0, 8).map(cut) }));
+  return g;
+}
+function launchItem(it) {
+  if (!it) return;
+  if (it.uwp && /^[\w.!\-_]+$/.test(it.uwp)) spawn('explorer.exe', ['shell:AppsFolder\\' + it.uwp], { detached: true, stdio: 'ignore' }).unref();
+  else if (typeof it.path === 'string' && it.path) shell.openPath(it.path);
+}
+function onMedia(m) { // music from Windows + cover (only fetched when the title changes)
+  all('media', m);
+  const title = m && m.title ? String(m.title) : '';
+  if (title !== lastTitle) { lastTitle = title; fetchArt(); }
+}
+function fetchArt() {
+  if (process.platform !== 'win32' || !lastTitle) return all('art', '');
+  if (artBusy) return; artBusy = true; const mine = lastTitle;
+  execFile('powershell', psArgs('art.ps1'), { windowsHide: true, timeout: 15000, maxBuffer: 8e6 }, (e, out) => {
+    artBusy = false; const b = String(out || '').trim();
+    all('art', b.length > 100 ? `data:image/${b.startsWith('/9j') ? 'jpeg' : 'png'};base64,${b}` : '');
+    if (mine !== lastTitle) fetchArt();
+  });
+}
+function migrateOld() { // moves layout and presets from the old folder (before the rename)
+  try {
+    const old = path.join(app.getPath('appData'), 'Wig' + 'dows'), cur = app.getPath('userData');
+    if (fs.existsSync(path.join(old, 'layout.json')) && !fs.existsSync(path.join(cur, 'layout.json'))) {
+      fs.mkdirSync(cur, { recursive: true });
+      for (const f of ['layout.json', 'presets.json']) if (fs.existsSync(path.join(old, f))) fs.copyFileSync(path.join(old, f), path.join(cur, f));
+    }
+  } catch {}
+}
+app.whenReady().then(() => {
+  if (!gotLock) return;
+  migrateOld();
+  syncWindows();
+  createApp();
+  syncWinKey();
+  ['display-added', 'display-removed', 'display-metrics-changed'].forEach(e => screen.on(e, syncWindows));
+  startStats(); startMedia(); startWindows(); startTaskbar(); watchWallpaper();
+
+  tray = new Tray(nativeImage.createFromPath(ICON).resize({ width: 32, height: 32 }));
+  tray.setToolTip('Widgdows (click to open, Ctrl+Alt+E)');
+  tray.on('click', openApp);
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open Widgdows', click: openApp },
+    { label: 'Quit', click: () => app.quit() }
+  ]));
+  globalShortcut.register('Control+Alt+E', openApp);
+  globalShortcut.register('Control+Alt+Space', toggleStart); // fallback if the Windows key can't be caught
+});
+
+/* ===== IPC ===== */
+ipcMain.handle('load', async (_, id) => { const c = readCfg(); return { widgets: (c.screens[id] || {}).widgets || null, taskbar: c.taskbar || null, settings: { ...DEF_SET, ...(c.settings || {}) }, sys: await sysInfo() }; });
+const toOverlay = (id, widgets) => [wins.get(Number(id)), topWins.get(Number(id))].forEach(w => { if (w && !w.isDestroyed()) w.webContents.send('layout', { id: String(id), widgets }); });
+ipcMain.handle('save', (_, id, widgets) => { const c = readCfg(); c.screens[id] = { widgets }; writeCfg(c); toOverlay(id, widgets); });
+ipcMain.on('layout-live', (_, id, widgets) => toOverlay(id, widgets)); // instant update while you drag
+ipcMain.handle('screens', () => screen.getAllDisplays().map((d, i) => ({ id: String(d.id), n: i + 1, w: d.bounds.width, h: d.bounds.height, primary: d.id === screen.getPrimaryDisplay().id })));
+ipcMain.handle('pick-image', async e => {
+  const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), { properties: ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }] });
+  return r.canceled ? null : r.filePaths[0];
+});
+ipcMain.handle('pick-app', async e => {
+  const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), { properties: ['openFile'], filters: [{ name: 'Programs and shortcuts', extensions: ['exe', 'lnk', 'bat', 'url'] }] });
+  if (r.canceled) return null;
+  const p = r.filePaths[0];
+  const icon = (await app.getFileIcon(p, { size: 'large' })).toDataURL();
+  let target = ''; if (/\.lnk$/i.test(p)) { try { target = shell.readShortcutLink(p).target; } catch {} }
+  return { k: 'app', path: p, target, name: path.basename(p).replace(/\.[^.]+$/, ''), icon };
+});
+ipcMain.handle('icon', async (_, p) => {
+  if (!p) return ''; if (iconCache.has(p)) return iconCache.get(p);
+  try { const u = (await app.getFileIcon(p, { size: 'large' })).toDataURL(); iconCache.set(p, u); return u; } catch { return ''; }
+});
+ipcMain.on('focus', (_, h) => { if (Number(h)) cmd({ focus: Number(h) }); });
+ipcMain.on('act', (_, a) => { if (a === 'recycle') spawn('explorer.exe', ['shell:RecycleBinFolder'], { detached: true, stdio: 'ignore' }).unref(); });
+ipcMain.on('launch', (_, p) => { if (typeof p === 'string' && p) shell.openPath(p); });
+ipcMain.on('hit', (e, v) => { if (!editing) { const w = BrowserWindow.fromWebContents(e.sender); if (w) w.setIgnoreMouseEvents(!v, { forward: true }); } });
+ipcMain.on('taskbar', (e, raw, payload) => { // the taskbar is shared by all screens
+  const c = readCfg(); c.taskbar = raw; writeCfg(c);
+  tbSend(payload);
+  [...wins.values(), appWin].forEach(w => { if (w && w.webContents !== e.sender && !w.isDestroyed()) w.webContents.send('taskbar-cfg', raw); });
+});
+function readLocales() { // locales/ in the app + the user's own in %APPDATA%/Widgdows/locales
+  const out = {};
+  for (const dir of [path.join(__dirname, 'locales'), path.join(app.getPath('userData'), 'locales')]) {
+    try { for (const f of fs.readdirSync(dir)) if (f.endsWith('.json')) { const k = f.slice(0, -5); out[k] = { ...(out[k] || {}), ...JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) }; } } catch {}
+  }
+  return out;
+}
+const presetsFile = () => path.join(app.getPath('userData'), 'presets.json');
+ipcMain.handle('locales', () => readLocales());
+ipcMain.on('settings-set', (_, s) => { const c = readCfg(); c.settings = { ...(c.settings || {}), ...s }; writeCfg(c); all('settings', { ...DEF_SET, ...c.settings }); syncNotch(); syncWinKey(); });
+ipcMain.handle('presets-get', () => { try { return JSON.parse(fs.readFileSync(presetsFile(), 'utf8')); } catch { return []; } });
+ipcMain.handle('presets-set', (_, p) => { fs.writeFileSync(presetsFile(), JSON.stringify(p, null, 2)); });
+ipcMain.handle('pick-font', async e => {
+  const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), { properties: ['openFile'], filters: [{ name: 'Fonts', extensions: ['ttf', 'otf', 'woff', 'woff2'] }] });
+  return r.canceled ? null : r.filePaths[0];
+});
+ipcMain.handle('preset-export', async (e, w) => {
+  const r = await dialog.showSaveDialog(BrowserWindow.fromWebContents(e.sender), { defaultPath: 'widgdows-preset.json', filters: [{ name: 'Widgdows preset', extensions: ['json'] }] });
+  if (!r.canceled && r.filePath) fs.writeFileSync(r.filePath, JSON.stringify(w, null, 2));
+});
+ipcMain.handle('preset-import', async e => {
+  const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), { properties: ['openFile'], filters: [{ name: 'Widgdows preset', extensions: ['json'] }] });
+  if (r.canceled) return null;
+  try { return JSON.parse(fs.readFileSync(r.filePaths[0], 'utf8')); } catch { return null; }
+});
+/* ===== Following Windows: language, 12/24 hours, accent color ===== */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function reg(key, val) {
+  return new Promise(res => execFile('reg', ['query', key, '/v', val], { windowsHide: true }, (e, out) => {
+    const m = !e && String(out).match(new RegExp(val + '\\s+REG_\\w+\\s+(.*)')); res(m ? m[1].trim() : '');
+  }));
+}
+async function sysInfo() {
+  let hour12 = null, accent = '';
+  if (process.platform === 'win32') { const v = await reg('HKCU\\Control Panel\\International', 'iTime'); if (v !== '') hour12 = v === '0'; }
+  try { accent = '#' + systemPreferences.getAccentColor().slice(0, 6); } catch {}
+  return { locale: app.getSystemLocale(), langs: app.getPreferredSystemLanguages(), hour12, dark: nativeTheme.shouldUseDarkColors, accent, platform: process.platform };
+}
+async function wallpaperPath() {
+  const tr = path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Themes', 'TranscodedWallpaper');
+  return fs.existsSync(tr) ? tr : (process.platform === 'win32' ? await reg('HKCU\\Control Panel\\Desktop', 'WallPaper') : '');
+}
+function watchWallpaper() {
+  setInterval(async () => { try { const m = fs.statSync(await wallpaperPath()).mtimeMs; if (lastWp && m !== lastWp) all('wallpaper-changed'); lastWp = m; } catch {} }, 30000);
+}
+const thumb = (buf, w = 96) => { const i = nativeImage.createFromBuffer(buf); return i.isEmpty() ? null : i.resize({ width: Math.min(Math.max(+w || 96, 32), 1280) }).toDataURL(); };
+ipcMain.handle('wallpaper', async (_, w) => { try { return thumb(fs.readFileSync(await wallpaperPath()), w); } catch { return null; } });
+ipcMain.handle('thumb', (_, p) => { try { return p ? thumb(fs.readFileSync(p)) : null; } catch { return null; } });
+ipcMain.handle('capture', async e => { // reads the screen (also Wallpaper Engine) while widgets are hidden for a moment
+  const me = BrowserWindow.fromWebContents(e.sender), d = screen.getDisplayMatching(me.getBounds());
+  const hide = [...wins.values(), appWin].filter(Boolean); hide.forEach(w => w.setOpacity(0)); await sleep(350);
+  try {
+    const srcs = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 160, height: 90 } });
+    const s = srcs.find(x => x.display_id === String(d.id)) || srcs[0];
+    return s ? s.thumbnail.toDataURL() : null;
+  } catch { return null; } finally { hide.forEach(w => w.setOpacity(1)); }
+});
+ipcMain.on('autostart', (_, v) => app.setLoginItemSettings({ openAtLogin: !!v, args: ['--hidden'] }));
+ipcMain.on('restart-explorer', () => execFile('cmd', ['/c', 'taskkill /f /im explorer.exe & start explorer.exe'], { windowsHide: true }, () => {}));
+ipcMain.on('open-data', () => shell.openPath(app.getPath('userData')));
+ipcMain.handle('diag', async () => ({
+  version: app.getVersion(), win11: parseInt(os.release().split('.')[2] || '0') >= 22000,
+  ps: process.platform === 'win32', taskbar: tbReady, media: mediaAt > 0, wins: winsAt > 0,
+  winkey: winkeyOn, notch: !!notchWin && !notchWin.isDestroyed(), autostart: app.getLoginItemSettings().openAtLogin, gallery: galleryCfg().browse, login: !!loadToken()
+}));
+
+/* ===== Gallery (GitHub as storage) ===== */
+function galleryCfg() {
+  const rd = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return {}; } };
+  const c = { branch: 'main', ...rd(path.join(__dirname, 'gallery.json')), ...rd(path.join(app.getPath('userData'), 'gallery.json')) };
+  c.browse = !!(c.owner && c.repo && c.owner !== 'OWNER'); c.publish = c.browse && !!c.clientId && !/YOUR_/.test(c.clientId);
+  return c;
+}
+const GH_HEAD = { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'Widgdows' };
+const rawUrl = (c, f) => `https://raw.githubusercontent.com/${c.owner}/${c.repo}/${c.branch}/${f}`;
+const tokenFile = () => path.join(app.getPath('userData'), 'gh.bin');
+function loadToken() { try { if (!ghToken) ghToken = safeStorage.decryptString(fs.readFileSync(tokenFile())); } catch {} return ghToken; }
+ipcMain.handle('gallery-index', async () => {
+  const c = galleryCfg(), cfg = { browse: c.browse, publish: c.publish };
+  if (!c.browse) return { cfg, items: [] };
+  try { const r = await net.fetch(rawUrl(c, 'index.json'), { headers: GH_HEAD }); if (!r.ok) throw new Error('HTTP ' + r.status); return { cfg, items: await r.json() }; }
+  catch (e) { return { cfg, items: [], error: String(e.message || e) }; }
+});
+ipcMain.handle('gallery-get', async (_, id) => {
+  const c = galleryCfg(); if (!/^[\w-]{1,80}$/.test(String(id))) return { error: 'id' };
+  try { const r = await net.fetch(rawUrl(c, `widgets/${id}.json`), { headers: GH_HEAD }); if (!r.ok) throw new Error('HTTP ' + r.status); return await r.json(); }
+  catch (e) { return { error: String(e.message || e) }; }
+});
+ipcMain.handle('gh-status', () => ({ loggedIn: !!loadToken() }));
+ipcMain.handle('gh-logout', () => { ghToken = null; try { fs.unlinkSync(tokenFile()); } catch {} });
+ipcMain.handle('gh-login', async e => { // GitHub "device flow": no password in the app
+  const c = galleryCfg(); if (!c.publish) return { error: 'config' };
+  try {
+    const r = await (await net.fetch('https://github.com/login/device/code', { method: 'POST', headers: GH_HEAD, body: JSON.stringify({ client_id: c.clientId, scope: 'public_repo' }) })).json();
+    if (!r.device_code) return { error: r.error || 'github' };
+    e.sender.send('gh-code', { code: r.user_code }); shell.openExternal('https://github.com/login/device');
+    let iv = (r.interval || 5) * 1000; const end = Date.now() + (r.expires_in || 900) * 1000;
+    while (Date.now() < end) {
+      await sleep(iv);
+      const t = await (await net.fetch('https://github.com/login/oauth/access_token', { method: 'POST', headers: GH_HEAD, body: JSON.stringify({ client_id: c.clientId, device_code: r.device_code, grant_type: 'urn:ietf:params:oauth:grant-type:device_code' }) })).json();
+      if (t.access_token) { ghToken = t.access_token; try { fs.writeFileSync(tokenFile(), safeStorage.encryptString(ghToken)); } catch {} return { ok: true }; }
+      if (t.error === 'slow_down') iv += 5000; else if (t.error && t.error !== 'authorization_pending') return { error: t.error };
+    }
+    return { error: 'expired' };
+  } catch (err) { return { error: String(err.message || err) }; }
+});
+ipcMain.handle('gallery-publish', async (_, { widget, meta }) => { // sent as an issue that a maintainer approves before it is shown
+  const c = galleryCfg(), tok = loadToken(); if (!c.publish) return { error: 'config' }; if (!tok) return { error: 'login' };
+  const json = JSON.stringify({ meta, widget }); if (json.length > 60000) return { error: 'too big' };
+  try {
+    const r = await net.fetch(`https://api.github.com/repos/${c.owner}/${c.repo}/issues`, { method: 'POST',
+      headers: { ...GH_HEAD, Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + tok },
+      body: JSON.stringify({ title: '[widget] ' + String(meta.name || 'Widget').slice(0, 80), body: `${String(meta.description || '').slice(0, 500)}\n\n\`\`\`json\n${json}\n\`\`\`` }) });
+    const j = await r.json(); return r.ok ? { ok: true, url: j.html_url } : { error: j.message || ('HTTP ' + r.status) };
+  } catch (e) { return { error: String(e.message || e) }; }
+});
+ipcMain.handle('start-data', async () => {
+  const apps = await scanApps(), s = startCfg(), st = settingsOf();
+  return { apps, groups: s.groups && s.groups.length ? s.groups : defaultGroups(apps), winKey: s.winKey !== false, theme: st.theme || null, settings: st, sys: await sysInfo() };
+});
+ipcMain.on('start-launch', (_, it) => { hideStart(); launchItem(it); });
+ipcMain.on('start-hide', () => hideStart());
+ipcMain.on('start-toggle', () => toggleStart());
+ipcMain.on('power', (_, a) => {
+  hideStart();
+  const run = { lock: ['rundll32.exe', ['user32.dll,LockWorkStation']], sleep: ['rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0']], restart: ['shutdown', ['/r', '/t', '0']], shutdown: ['shutdown', ['/s', '/t', '0']] }[a];
+  if (run && process.platform === 'win32') execFile(run[0], run[1], { windowsHide: true }, () => {});
+});
+ipcMain.on('open-app', () => openApp());
+ipcMain.on('media-key', (_, k) => { const vk = { playpause: 179, next: 176, prev: 177 }[k]; if (vk) cmd({ key: vk }); });
+/* ===== Photos, frosted glass and shortcuts ===== */
+const IMG_RE = /\.(jpe?g|png|gif|webp|bmp)$/i;
+ipcMain.handle('pick-folder', async e => { const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), { properties: ['openDirectory'] }); return r.canceled ? null : r.filePaths[0]; });
+ipcMain.handle('list-images', (_, dir) => { try { return fs.readdirSync(String(dir)).filter(f => IMG_RE.test(f)).slice(0, 300).map(f => path.join(String(dir), f)); } catch { return []; } });
+const glassFile = () => path.join(app.getPath('userData'), 'glass.jpg');
+const jpegUrl = img => 'data:image/jpeg;base64,' + (img.getSize().width > 2560 ? img.resize({ width: 2560 }) : img).toJPEG(82).toString('base64');
+async function glassData() { // the picture behind "frosted glass": your own snapshot, or else the Windows wallpaper
+  try {
+    if (fs.existsSync(glassFile())) return 'data:image/jpeg;base64,' + fs.readFileSync(glassFile()).toString('base64');
+    const i = nativeImage.createFromBuffer(fs.readFileSync(await wallpaperPath())); return i.isEmpty() ? null : jpegUrl(i);
+  } catch { return null; }
+}
+ipcMain.handle('glass', () => glassData());
+ipcMain.handle('glass-set', async (e, src) => {
+  try {
+    if (src === 'wallpaper') { try { fs.unlinkSync(glassFile()); } catch {} }
+    else if (src === 'file') {
+      const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), { properties: ['openFile'], filters: [{ name: 'Images', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp'] }] });
+      if (r.canceled) return false;
+      const i = nativeImage.createFromPath(r.filePaths[0]); if (i.isEmpty()) return false;
+      fs.writeFileSync(glassFile(), (i.getSize().width > 2560 ? i.resize({ width: 2560 }) : i).toJPEG(85));
+    } else if (src === 'screen') { // snapshot of the desktop (works with Wallpaper Engine) while all Widgdows windows are hidden
+      const d = screen.getPrimaryDisplay(), hide = [...wins.values(), ...topWins.values(), appWin, notchWin, startWin].filter(w => w && !w.isDestroyed());
+      hide.forEach(w => w.setOpacity(0)); await sleep(450);
+      try {
+        const srcs = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: Math.round(d.bounds.width * d.scaleFactor), height: Math.round(d.bounds.height * d.scaleFactor) } });
+        const s = srcs.find(x => x.display_id === String(d.id)) || srcs[0]; if (!s) return false;
+        fs.writeFileSync(glassFile(), s.thumbnail.toJPEG(85));
+      } finally { hide.forEach(w => w.setOpacity(1)); }
+    }
+    all('glass', await glassData()); return true;
+  } catch { return false; }
+});
+ipcMain.on('open-special', (_, what) => {
+  hideStart();
+  if (what === 'explorer') spawn('explorer.exe', [], { detached: true, stdio: 'ignore' }).unref();
+  else if (what === 'downloads') shell.openPath(app.getPath('downloads'));
+  else if (what === 'settings') shell.openExternal('ms-settings:');
+});
+ipcMain.on('set-edit', (_, v) => setEdit(v));
+ipcMain.on('quit', () => app.quit());
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+  if (mediaProc) mediaProc.kill();
+  if (winProc) winProc.kill();
+  if (winkeyProc) winkeyProc.kill();
+  if (tbProc) { try { tbProc.stdin.end(); } catch {} } // closed stdin => the script restores the taskbar
+});
